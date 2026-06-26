@@ -1,7 +1,10 @@
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional
 import uuid
-
+from datetime import datetime
+from datetime import timedelta
+import time
+import json
 class AbstractAccount(ABC):
 
     def __init__(self, user_id, data, currency, balance, status):
@@ -35,22 +38,23 @@ class BankAccount(AbstractAccount):
     CURRENCY = ("RUB", "USD", "EUR", "KZT", "CNY")
 
     def __init__(self, data, balance, currency, status = "active", user_id = None):
-        if str(user_id) == "":
-            raise InvalidOperationError("Empty id")
+        if user_id is None:
+            user_id = uuid.uuid4().hex[:8]
 
-        if str(data) =="":
+        elif str(user_id).strip() == "":
+            raise InvalidOperationError("ID can't be empty")
+        
+        if not isinstance(currency, str) or currency.upper() not in self.CURRENCY:
+            raise InvalidOperationError("Недопустимая валюта")
+
+        if not data or not str(data).strip():
             raise InvalidOperationError("Empty name")
 
-        if balance < 0:
+        if not isinstance(balance, (int, float)) or balance < 0:
             raise InvalidOperationError("Negative balance")
 
         if status not in self.STATUS:
             raise InvalidOperationError("Invalid status")
-        
-        if user_id is None:
-            user_id = uuid.uuid4().hex[:8]
-        
-        InvalidOperationError("Invalid id")
     
         super().__init__(user_id, data, currency, balance, status)
 
@@ -59,9 +63,9 @@ class BankAccount(AbstractAccount):
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
         if self.status == "close":
-            raise AccountClosedError("Account close")
-        if amount <0:
-            raise InvalidOperationError("Negative balance")
+            raise AccountClosedError("Account closed")
+        if not isinstance(amount, (int, float)) or amount <= 0:
+            raise InvalidOperationError("Negative balance or TypeError")
         
         self._balance += amount
 
@@ -137,6 +141,8 @@ class PremiumAccount(BankAccount):
         self._max_transaction_limit = max_transaction_limit
 
     def withdraw(self, amount):
+        if not isinstance(amount, (int, float)) or amount <= 0:
+            raise InvalidOperationError("Сумма снятия <=0")
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
         if self.status == "close":
@@ -225,7 +231,7 @@ class InvestmentAccount(BankAccount):
                 f"Portfolio: {self._portfolio}\n"
                 f"Projected yearly growth: {self.project_yearly_growth()} {self.currency}")
 
-"""
+
 class Client:
     def __init__(self,
         full_name: str,
@@ -233,27 +239,410 @@ class Client:
         phone: str = "",
         email: str = "",
         status: str = "active",
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None, #// id
+        account_ids: Optional[List[str]] = None
     ):
         if age < 18:
             raise ValueError("Возраст меньше 18")
-        if status not in "active":
-            raise ValueError("Cxtn заморожен или закрыт")
+        if status != "active":
+            raise ValueError("Счет заморожен или закрыт")
         
         self._full_name = full_name
         self._age = age
         self._phone = phone
         self._email = email
         self._status = status
-        self._user_ids: List[str] = []
+        self._user_id: str = user_id
+        self._account_ids = account_ids or []
+
+    def add_account_id(self, account_id: str):
+        self._account_ids.append(account_id)
 
 
 class Bank:
+    def __init__(self, name: str):
+        self.name = name
+        self._clients: Dict[str, 'Client'] = {}
+        self._accounts: Dict[str, 'AbstractAccount'] = {}
+        self._attempts: Dict[str, int] = {}
+        self._blocked_users: set = set()
+        self._suspicious_users: List[Dict] = []
+
+    def add_client(self, client: 'Client'):
+        if client._user_id in self._clients:
+            raise InvalidOperationError("Клиент с данным id уже существует")
+        self._clients[client._user_id] = client
+        self._attempts[client._user_id] = 0
+        return client._user_id
+    
+    def get_client(self, user_id: str):
+        if user_id not in self._clients:
+            raise ValueError("Клиент с данным id не найден")
+        return self._clients[user_id]
+    
+    def open_account(self, user_id: str, account: AbstractAccount):
+        client = self.get_client(user_id)
+
+        if account.user_id in self._accounts:
+            raise InvalidOperationError("Счёт уже существует")
+        
+        self._accounts[account.user_id] = account
+        if hasattr(client, 'add_account_id'):
+            client.add_account_id(account.user_id)
+        return account.user_id
+
+    def close_account(self, account_id: str, user_id: str):
+        if user_id not in self._clients:
+            raise ValueError("Клиент не найден")
+        
+        client = self._clients[user_id]
+        if account_id not in self._accounts:
+            raise ValueError(f"Счёт {account_id} не найден")
+        
+        if account_id not in client._account_ids:
+            raise InvalidOperationError(f"Клиент {user_id} не владеет счётом {account_id}")
+        
+        self._accounts[account_id].status = "close"
+
+
+
+    def _check_owner(self, account_id: str, user_id: str):
+        if user_id not in self._clients:
+            raise ValueError("Клиент не найден")
+        if account_id not in self._accounts:
+            raise ValueError(f"Счёт {account_id} не найден")
+        if account_id not in self._clients[user_id]._account_ids:
+            raise InvalidOperationError(f"Клиент {user_id} не владеет счётом {account_id}")
+        return self._accounts[account_id]
+    
+    def _log_suspicious(self, user_id: str, action: str):
+        self._suspicious_users.append({
+            "user_id": user_id,
+            "action": action,
+            "timestamp": datetime.now().isoformat()
+        })
+
+    def _is_night_time(self):
+        return 0 <= datetime.now().hour < 5
+
+    def freeze_account(self, account_id: str, user_id: str):
+        account = self._check_owner(account_id, user_id)
+        account.status = "frozen"
+        self._log_suspicious(user_id, f"freeze account {account_id}")
+
+        if self._is_night_time():
+            raise InvalidOperationError("Операции запрещены с 00:00 до 05:00")
+
+    def unfreeze_account(self, account_id: str, user_id: str):
+        account = self._check_owner(account_id, user_id)
+        account.status = "active"
+
+    def search_accounts(self, **filters):
+        results = []
+        for account in self._accounts.values():
+            if "status" in filters and account.status != filters["status"]:
+                continue
+            if "currency" in filters and account.currency != filters["currency"]:
+                continue
+            if "min_balance" in filters and account._balance < filters["min_balance"]:
+                continue
+            if "max_balance" in filters and account._balance > filters["max_balance"]:
+                continue
+            results.append(account)
+ 
+        return results
+
+    def authenticate_client(self, user_id: str, password: str):
+        if user_id in self._blocked_users:
+            raise InvalidOperationError("Аккаунт заблокирован")
+        if user_id not in self._clients:
+            raise ValueError("Клиент не найден.")
+        client = self._clients[user_id]
+
+        if password != client.password:
+            self._attempts[user_id] = self._attempts.get(user_id, 0) + 1
+
+            if self._attempts[user_id] >= 3:
+                self._blocked_users.add(user_id)
+                raise InvalidOperationError("3 неверные пароля, аккаунт заблокирован")
+
+            remain = 3 - self._attempts[user_id]
+            raise ValueError(f"Неверный пароль. Осталось попыток: {remain}.")
+
+        self._attempts[user_id] = 0
+        return True
+    
+    def get_total_balance(self, user_id: Optional[str] = None):
+        
+        if user_id is None:
+            return sum(acc._balance for acc in self._accounts.values())
+            
+        client = self._clients[user_id]
+        total = 0.0
+        for acc_id in client._account_ids:
+            if acc_id in self._accounts:
+                total += self._accounts[acc_id]._balance
+        return total
+    
+    def get_clients_ranking(self, top_n: int = 10):
+        
+        ranking = []
+        for client in self._clients.values():
+            client_total = 0.0
+            
+            for acc_id in client._account_ids:
+                if acc_id in self._accounts:
+                    client_total += self._accounts[acc_id]._balance
+            
+            ranking.append({
+                "user_id": client._user_id,
+                "name": client._full_name,
+                "total_balance": client_total,
+                "accounts_count": len(client._account_ids)
+            })
+        
+        ranking.sort(key=lambda x: x["total_balance"], reverse=True)
+        return ranking[:top_n]
+
+class Transaction:
+    def __init__(self,
+                 tx_type: str,
+                 amount: float,
+                 currency: str,
+                 sender: Optional[str] = None,
+                 receiver: Optional[str] = None,
+                 commission: float = 0.0):
+        
+        self.id = uuid.uuid4().hex[:8]
+        self.type = tx_type
+        self.amount = amount
+        self.currency = currency
+        self.commission = commission
+        self.sender = sender
+        self.receiver = receiver
+        self.status = "pending"
+        self.reason = ""
+        self.created_at = datetime.now()
+        self.updated_at = datetime.now()
+
+class TransactionQueue:
     def __init__(self):
-        self._clients = {}
+        self._pending = []
+        self._history = []
 
-    def add_client(self):
-        self._clients[self._clients.user_id] = _lient
+    def add(self, transaction, priority: int = 0, delay_seconds: int = 0):
+        scheduled_time = datetime.now() + timedelta(seconds=delay_seconds)
+        self._pending.append({
+            "priority": priority,
+            "scheduled": scheduled_time,
+            "tx": transaction
+        })
 
-    def open_account(self):
-"""
+    def get_ready(self):
+        now = datetime.now()
+        ready_items = []
+        still_waiting = []
+
+        for item in self._pending:
+            if item["tx"].status == "pending" and item["scheduled"] <= now:
+                ready_items.append(item)
+            else:
+                still_waiting.append(item)
+
+        self._pending = still_waiting
+        ready_items.sort(key=lambda x: x["priority"], reverse=True)
+        return [item["tx"] for item in ready_items]
+
+    def cancel(self, transaction_id: str):
+        for item in self._pending:
+            tx = item["tx"]
+            if tx.id == transaction_id and tx.status == "pending":
+                tx.status = "cancelled"
+                tx.reason = "Отменена пользователем"
+                tx.updated_at = datetime.now()
+                return True
+        return False
+
+class TransactionProcessor:
+    
+    def __init__(self, bank, audit=None, exchange_rates=None, max_retries=3, retry_delay=1.0):
+        self.bank = bank
+        self.audit = audit
+        self.exchange_rates = exchange_rates or {}
+        self.max_retries = max_retries
+        self.retry_delay = retry_delay
+        self.error_log = []
+
+    def process(self, transaction):
+        transaction.commission = self._calc_commission(transaction)
+
+        if hasattr(transaction, 'sender_currency') and hasattr(transaction, 'receiver_currency'):
+            if transaction.sender_currency != transaction.receiver_currency:
+                self._convert(transaction)
+
+
+        if self.audit:
+            flags = self.audit.check_transaction(transaction)
+            risk = self.audit.calculate_risk_level(flags)
+
+            if risk == "высокий":
+                self.audit.record("SECURITY", "Операция заблокирована: высокий риск", transaction.sender)
+                transaction.status = "failed"
+                transaction.reason = "Операция отклонена"
+                transaction.updated_at = datetime.now()
+                return False
+
+            if risk != "низкий":
+                self.audit.record("WARNING", f"Подозрение: {', '.join(flags)}", transaction.sender)
+
+        success = self._execute_with_retries(transaction)
+
+        transaction.status = "completed" if success else "failed"
+        
+        if not success and not transaction.reason:
+            transaction.reason = "Превышено количество попыток выполнения"
+
+        transaction.updated_at = datetime.now()
+        return success
+
+    def _execute_with_retries(self, tx):
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                if self._run_bank_logic(tx):
+                    return True
+            except ValueError as e:
+                tx.reason = str(e)
+                self._log_error(tx, str(e))
+                return False
+            except Exception as e:
+                self._log_error(tx, f"Попытка {attempt} failed: {e}")
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_delay)
+                else:
+                    tx.reason = "Технический сбой после повторов"
+                    return False
+        return False
+    
+    def _calc_commission(self, tx):
+        if tx.type == "transfer":
+            return max(tx.amount * 0.01, 10.0) #Пусть комиссия 1 процент, минимум 10
+        return max(tx.amount * 0.005, 1.0) #0.5 процентом иначе
+    
+    def _convert(self, tx):
+        pair = f"{tx.sender_currency}/{tx.receiver_currency}"
+        rate = self.exchange_rates.get(pair)
+        if rate is None:
+            raise ValueError(f"Курс для пары {pair} не найден")
+            
+        tx.original_amount = tx.amount
+        tx.amount *= rate
+        tx.exchange_rate = rate
+    
+    def _run_bank_logic(self, tx):
+        acc_from = self.bank._accounts.get(tx.sender)
+        acc_to = self.bank._accounts.get(tx.receiver)
+
+        if acc_from and acc_from.status == "frozen":
+            raise ValueError("Счёт отправителя заморожен")
+        if acc_to and acc_to.status == "frozen":
+            raise ValueError("Счёт получателя заморожен")
+
+        total_deduct = tx.amount + tx.commission
+
+        if getattr(tx, 'is_external', False) and tx.type == "transfer":
+            external_fee = 50.0
+            total_deduct += external_fee
+
+        if tx.type in ("transfer", "withdrawal"):
+            is_premium = hasattr(acc_from, '_overdraft_limit')
+            
+            if not is_premium and acc_from._balance < total_deduct:
+                raise ValueError("Недостаточно средств. Уход в минус только для Premium-счета")
+
+        if tx.type == "transfer":
+            acc_from._balance -= total_deduct
+            if acc_to:
+                acc_to._balance += tx.amount
+        elif tx.type == "deposit":
+            acc_to._balance += tx.amount
+        elif tx.type == "withdrawal":
+            acc_from._balance -= total_deduct
+
+        return True
+
+    def _log_error(self, tx, msg: str):
+        self.error_log.append({
+            "tx_id": tx.id,
+            "timestamp": datetime.now().isoformat(),
+            "error": msg
+        })
+
+class AuditLog:
+    def __init__(self, 
+                 log_file: str = "audit.json",
+                 large_amount: float = 10000.0,
+                 freq_limit: int = 5,
+                 night_start: int = 0,
+                 night_end: int = 5):
+        
+        self._logs = []
+        self.log_file = log_file
+        self.levels = ["INFO", "WARNING", "SECURITY", "CRITICAL"]
+        
+        self.large_amount = large_amount
+        self.freq_limit = freq_limit
+        self.night_start = night_start
+        self.night_end = night_end
+        self.known_accounts = set()
+
+    def check_transaction(self, transaction, recent_ops_count: int = 0):
+        flags = []
+        hour = datetime.now().hour
+
+        if transaction.amount >= self.large_amount:
+            flags.append("Крупная сумма")
+        if recent_ops_count >= self.freq_limit:
+            flags.append("Частые операции")
+        if transaction.receiver and transaction.receiver not in self.known_accounts:
+            flags.append("Перевод на новый счёт")
+            self.known_accounts.add(transaction.receiver)
+        if self.night_start <= hour < self.night_end:
+            flags.append("Ночная операция")
+
+        return flags
+    
+    def calculate_risk_level(self, flags: list):
+        if not flags: return "низкий"
+        if len(flags) == 1: return "средний"
+        return "высокий"
+
+    def record(self, level: str, message: str, user_id: str = ""):
+        self._logs.append({"time": datetime.now().isoformat(), "level": level, "msg": message, "user": user_id})
+        with open(self.log_file, 'w', encoding='utf-8') as f:
+            json.dump(self._logs, f, ensure_ascii=False, indent=2)
+
+    def filter(self, level: str = None, user_id: str = None):
+        res = []
+        for log in self._logs:
+            if level and log["level"] != level: continue
+            if user_id and log["user"] != user_id: continue
+            res.append(log)
+        return res
+    
+    def get_suspicious_ops(self):
+        return [log for log in self._logs if log["level"] in ("WARNING", "SECURITY")]
+
+    def get_client_risk_profile(self, user_id: str):
+        profile = {"низкий": 0, "средний": 0, "высокий": 0}
+        for log in self._logs:
+            if log["user"] == user_id:
+                if log["level"] == "SECURITY": profile["высокий"] += 1
+                elif log["level"] == "WARNING": profile["средний"] += 1
+                else: profile["низкий"] += 1
+        return profile
+
+    def get_error_stats(self):
+        stats = {}
+        for log in self._logs:
+            stats[log["level"]] = stats.get(log["level"], 0) + 1
+        return stats
