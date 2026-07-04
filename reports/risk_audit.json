@@ -1,0 +1,17 @@
+{
+  "total_events": 25,
+  "by_level": {
+    "WARNING": 21,
+    "SECURITY": 1,
+    "INFO": 3
+  },
+  "suspicious_count": 22,
+  "critical_events": [
+    {
+      "time": "2026-07-04T20:58:55.643854",
+      "level": "SECURITY",
+      "msg": "Операция заблокирована: высокий риск",
+      "user": "a3"
+    }
+  ]
+}

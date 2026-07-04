@@ -1,0 +1,2 @@
+bank_name,total_clients,total_accounts,global_balance,top_clients
+ExampleBank,5,15,247716.25,"[{'user_id': 'd5', 'name': 'Дмитрий', 'total_balance': 107416.15000000001, 'accounts_count': 3}, {'user_id': 'd3', 'name': 'Виктор', 'total_balance': 76657.5, 'accounts_count': 3}, {'user_id': 'd4', 'name': 'Галина', 'total_balance': 24200.0, 'accounts_count': 3}]"

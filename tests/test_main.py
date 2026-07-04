@@ -5,6 +5,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../s
 from main import Bank, Client, BankAccount, AccountFrozenError, InvalidOperationError, InsufficientFundsError, InvestmentAccount
 from main import SavingsAccount, PremiumAccount
 from main import Transaction, TransactionQueue, TransactionProcessor, AuditLog
+from main import Bank, ReportBuilder
+from datetime import datetime
+from datetime import timedelta
 
 def main():
 
@@ -396,7 +399,7 @@ def main():
 
     blocked = 0
     warned = 0
-    print("Запуск анализа...")
+    print("Запуск анализа")
     for i, txs in enumerate(txs):
         ops_count = 6 if i >= 7 else 0
         flags = audit.check_transaction(tx, recent_ops_count=ops_count)
@@ -426,7 +429,206 @@ def main():
     print(f"Статистика логов: {stats}")
     assert len(audit.filter(level="SECURITY")) == blocked, "Фильтр SECURITY не работает"
     print("Тесты аудита и рисков пройдены успешно!\n")
+
+
+
+
+###Day6######
+
+    example_bank = Bank("ExampleBank")
+    example_audit = AuditLog("example_audit.json", large_amount=50000, freq_limit=4)
+
+    example_clients = [
+    Client("Анна", age=28, user_id="d1"),
+    Client("Борис", age=35, user_id="d2"),
+    Client("Виктор", age=42, user_id="d3"),
+    Client("Галина", age=31, user_id="d4"),
+    Client("Дмитрий", age=29, user_id="d5"),
+]
+
+    for c in example_clients:
+        c.password = "123"
+        example_bank.add_client(c)
+
+    example_accounts = [
+        BankAccount("u1", 10000, "RUB", user_id="a1"),
+        BankAccount("u1", 5000, "USD", user_id="a2"),
+        PremiumAccount("Борис", 20000, "RUB", overdraft_limit=5000, user_id="a3"),
+        PremiumAccount("Борис", 3000, "EUR", overdraft_limit=2000, user_id="a4"),
+        SavingsAccount("Виктор", 50000, "RUB", min_balance=10000, user_id="a5"),
+        BankAccount("Виктор", 1500, "USD", user_id="a6"),
+        BankAccount("Галина", 8000, "RUB", user_id="a7"),
+        PremiumAccount("Галина", 12000, "USD", overdraft_limit=3000, user_id="a8"),
+        InvestmentAccount("Дмитрий", 100000, "RUB", user_id="a9"),
+        BankAccount("Дмитрий", 2000, "EUR", user_id="a10"),
+        BankAccount("Анна", 3000, "EUR", user_id="a11"),
+        BankAccount("Борис", 1000, "RUB", user_id="a12"),
+        SavingsAccount("Виктор", 25000, "USD", min_balance=5000, user_id="a13"),
+        BankAccount("Галина", 4000, "RUB", user_id="a14"),
+        BankAccount("Дмитрий", 6000, "USD", user_id="a15"),
+    ]
+
+    data = [
+        ("d1", ["a1","a2","a11"]), ("d2", ["a3","a4","a12"]),
+        ("d3", ["a5","a6","a13"]), ("d4", ["a7","a8","a14"]),
+        ("d5", ["a9","a10","a15"])
+    ]
+
+    for uid, aids in data:
+        for acc in example_accounts:
+            if acc.user_id in aids:
+                example_bank.open_account(uid, acc)
+
+
+    print("ввод 40 транзакций...")
+    example_txs=[]
+
+    #Нормальные операции
+    for i in range(25):
+        tx_type = ["transfer","deposit","withdrawal"][i%3]
+        sender = f"a{(i%15)+1}" if tx_type != "deposit" else None
+        receiver = f"a{(i%15)+2}" if tx_type != "withdrawal" else None
+        if receiver and int(receiver[1:]) > 15: receiver = "a1"
+        example_txs.append(Transaction(tx_type, 100+i*10, "RUB", sender, receiver))
+
+    #Ошибочные операции
+    example_txs.append(Transaction("withdrawal", 999999, "RUB", sender="a1"))
+    example_txs.append(Transaction("transfer", 500, "RUB", sender="a99", receiver="a1"))
+    example_txs.append(Transaction("deposit", 1000, "RUB", receiver="a99"))
+    example_txs.append(Transaction("withdrawal", 100, "RUB", sender="a1"))
+    example_txs.append(Transaction("withdrawal", 100, "RUB", sender="a1"))
+    example_txs.append(Transaction("withdrawal", 100, "RUB", sender="a1"))
+    example_txs.append(Transaction("withdrawal", 100, "RUB", sender="a1"))
+    example_txs.append(Transaction("transfer", 100, "RUB", sender="a1", receiver="a99"))
+
+    #Подозрительные
+    example_txs.append(Transaction("transfer", 75000, "RUB", sender="a1", receiver="a2"))
+    example_txs.append(Transaction("transfer", 120000, "RUB", sender="a3", receiver="new_ext_01"))
+    example_txs.append(Transaction("withdrawal", 60000, "RUB", sender="a5"))
+    example_txs.append(Transaction("transfer", 500, "RUB", sender="a1", receiver="new_ext_02"))
+    example_txs.append(Transaction("transfer", 500, "RUB", sender="a1", receiver="new_ext_03", is_external=True))
+    example_txs.append(Transaction("transfer", 500, "RUB", sender="a1", receiver="new_ext_04"))
+    example_txs.append(Transaction("transfer", 500, "RUB", sender="a1", receiver="new_ext_05"))
+
+    print("Обработка...")
+    queue = TransactionQueue()
+    processor = TransactionProcessor(bank=example_bank, audit=example_audit, max_retries=2)
+    
+    for tx in example_txs:
+        priority = 10 if tx.type == "withdrawal" else 5
+        delay = 0.1 if tx.amount > 50000 else 0
+        queue.add(tx, priority=priority, delay_seconds=delay)
+
+
+    stats = {"ok":0, "fail":0, "suspicious":0}
+    for i in range(len(example_txs) + 5):
+        ready = queue.get_ready()
+        if not ready:
+            time.sleep(0.2)
+            if len(queue._pending) == 0: break
+            continue
+        for tx in ready:
+            
+            ok = processor.process(tx)
+            status = "OK" if ok else "FAIL"
+            if ok: stats["ok"] += 1
+            else: stats["fail"] += 1
+        
+    
+            if tx.id.endswith("0") or tx.id.endswith("5"):
+                reason = f" | {tx.reason}" if tx.reason else ""
+                print(f"  {status} {tx.type:10} {tx.amount:8} {tx.currency} {reason}")
+        
+    stats["suspicious"] = len([log for log in example_audit._logs if log["level"] in ("WARNING", "SECURITY")])
+    
+    print(f"\nОбработано: {stats['ok']}| {stats['fail']}| {stats['suspicious']} подозрительных")
+
+
+    print("Операции над пользователями")
+    print("\n Просмотр первого клиента d1")
+    user1 = example_bank.get_client("d1")
+    print(f"   Счета: {len(user1._account_ids)}")
+    for aid in user1._account_ids:
+        acc = example_bank._accounts[aid]
+        print(f"    {aid}: {acc._balance} {acc.currency} [{acc.status}]")
+    
+    print(f"\nИстория операций user1:")
+    user1_logs = example_audit.filter(user_id="a1")
+    for log in user1_logs[-5:]:
+        print(f"   [{log['level']}] {log['msg'][:50]}...")
+    
+    print(f"\nПодозрительные операции по user1")
+    for log in example_audit.get_suspicious_ops():
+        if log["user"] == "a1":
+            print(f"    {log['msg']}")
+
+    print("\nТОП-3 клиентов по балансу:")
+    top = example_bank.get_clients_ranking(top_n=3)
+    for i, c in enumerate(top, 1):
+        print(f"   {i}. {c['name']}: {c['total_balance']:.0f} (счетов: {c['accounts_count']})")
+    
+    print(f"\nСтатистика транзакций:")
+    print(f"   Всего в логе: {len(example_audit._logs)}")
+    print(f"   По уровням: {example_audit.get_error_stats()}")
+    
+    print(f"\nОбщий баланс банка: {example_bank.get_total_balance():.2f}")
+    
+    assert stats["ok"] > 20, "Ошибки в нормальных операциях"
+    assert stats["suspicious"] >= 5, "Ошибка в подозрительных операциях"
+    assert len(example_audit.filter(level="SECURITY")) > 0, "Нет security в аудите"
+    print("Тесты Day6 пройдены")
+
+
+    example_bank.freeze_account("a5", "d3")
+    example_bank.freeze_account("a9", "d5")
+    example_bank.close_account("a12", "d2")
+    for i in range(5):
+        fake_date = (datetime.now() - timedelta(days=i)).isoformat()
+        example_audit._logs.append({
+            "time": fake_date,
+            "level": ["INFO", "WARNING"][i % 2],
+            "msg": f"Тестовое событие {i}",
+            "user": f"a{i+1}"
+    })
+
+
+## Day7  тестирование####
+
+
+    builder = ReportBuilder(example_bank, example_audit)
+
+    client_rep = builder.get_client_report("d1")
+    builder.export_to_json(client_rep, "reports/client_d1.json")
+    builder.export_text(client_rep, "reports/client_d1.txt")
+    print("Отчёт клиента d1 сохранён")
+
+    bank_rep = builder.get_bank_report()
+    builder.export_to_csv([bank_rep], "reports/bank_summary.csv")
+    print("Отчет отчёт по банку сохранён")
+
+    risk_rep = builder.get_risk_report()
+    builder.export_to_json(risk_rep, "reports/risk_audit.json")
+    print(f"Всего транзакций: {risk_rep['total_events']}, подозрительных: {risk_rep['suspicious_count']}")
+
+    chart_msg = builder.save_graph("results")
+    print(chart_msg)
+
+    files_created = [
+        "reports/client_d1.json", "reports/bank_summary.csv", 
+        "reports/risk_audit.json", "results/accounts_status.png", 
+        "results/top_balances.png", "results/audit_activity.png"
+    ]
+    
+    for f in files_created:
+        assert os.path.exists(f), f"Ошибка, файл {f} не создан"
+    
+    print("\nДень 7 тесты пройдены")
+
+
     print("All tests passed!")
+
+
+
 
 if __name__ == "__main__":
     main()

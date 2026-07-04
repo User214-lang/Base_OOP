@@ -5,6 +5,11 @@ from datetime import datetime
 from datetime import timedelta
 import time
 import json
+import csv
+import os
+import matplotlib.pyplot as plt
+from collections import Counter
+
 class AbstractAccount(ABC):
 
     def __init__(self, user_id, data, currency, balance, status):
@@ -34,7 +39,7 @@ class InsufficientFundsError(Exception): pass
 
 class BankAccount(AbstractAccount):
 
-    STATUS = ("active", "frozen", "close")
+    STATUS = ("active", "frozen", "closed")
     CURRENCY = ("RUB", "USD", "EUR", "KZT", "CNY")
 
     def __init__(self, data, balance, currency, status = "active", user_id = None):
@@ -62,7 +67,7 @@ class BankAccount(AbstractAccount):
     def deposit(self, amount):
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
-        if self.status == "close":
+        if self.status == "close": #//closed?
             raise AccountClosedError("Account closed")
         if not isinstance(amount, (int, float)) or amount <= 0:
             raise InvalidOperationError("Negative balance or TypeError")
@@ -108,10 +113,11 @@ class SavingsAccount(BankAccount):
 
     def withdraw(self, amount):
         
+        super().withdraw(amount)
         if self._balance - amount < self._min_balance:
             raise InsufficientFundsError(
-                f"Снятие невозможно. Минимальный остаток: {self._min_balance} {self.currency}")
-        super().withdraw(amount)
+            f"Снятие невозможно. Минимальный остаток: {self._min_balance} {self.currency}")
+        self._balance -= amount
 
     def apply_monthly_interest(self):
         interest = self._balance * self._monthly_interest_rate
@@ -411,6 +417,7 @@ class Transaction:
                  currency: str,
                  sender: Optional[str] = None,
                  receiver: Optional[str] = None,
+                 is_external: bool = False,
                  commission: float = 0.0):
         
         self.id = uuid.uuid4().hex[:8]
@@ -424,6 +431,7 @@ class Transaction:
         self.reason = ""
         self.created_at = datetime.now()
         self.updated_at = datetime.now()
+        self.is_external = is_external
 
 class TransactionQueue:
     def __init__(self):
@@ -646,3 +654,86 @@ class AuditLog:
         for log in self._logs:
             stats[log["level"]] = stats.get(log["level"], 0) + 1
         return stats
+    
+
+
+###Day7-визуализация###
+class ReportBuilder:
+    def __init__(self, bank, audit):
+        self.bank = bank
+        self.audit = audit
+
+    def get_client_report(self, user_id: str):
+        client = self.bank.get_client(user_id)
+        accounts = [self.bank._accounts[aid] for aid in client._account_ids if aid in self.bank._accounts]
+        return {
+            "user_id": user_id,
+            "name": client._full_name,
+            "total_balance": sum(a._balance for a in accounts),
+            "accounts": [{"id": a.user_id, "currency": a.currency, "balance": a._balance} for a in accounts],
+            "risk_events": len([l for l in self.audit._logs if l["user"] == user_id])
+        }
+
+    def get_bank_report(self):
+        return {
+            "bank_name": self.bank.name,
+            "total_clients": len(self.bank._clients),
+            "total_accounts": len(self.bank._accounts),
+            "global_balance": self.bank.get_total_balance(),
+            "top_clients": self.bank.get_clients_ranking(3)
+        }
+
+    def get_risk_report(self):
+        return {
+            "total_events": len(self.audit._logs),
+            "by_level": self.audit.get_error_stats(),
+            "suspicious_count": len(self.audit.get_suspicious_ops()),
+            "critical_events": self.audit.filter(level="SECURITY")
+        }
+
+    def export_to_json(self, data: dict, filename: str):
+        with open(filename, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    def export_to_csv(self, data: dict, filename: str):
+        if isinstance(data, dict): data = [data]
+        with open(filename, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=data[0].keys())
+            writer.writeheader()
+            writer.writerows(data)
+
+    def export_text(self, data: dict, filename: str):
+        with open(filename, 'w', encoding='utf-8') as f:
+            for k, v in data.items():
+                f.write(f"{k}: {v}\n")
+
+    def save_graph(self, output_dir: str = "results"):
+        os.makedirs(output_dir, exist_ok=True)
+
+        statuses = Counter(acc.status for acc in self.bank._accounts.values())
+        plt.figure()
+        plt.pie(statuses.values(), labels=statuses.keys())
+        plt.title("Статусы счетов")
+        plt.savefig(f"{output_dir}/accounts_status.png")
+        plt.close()
+
+        top = self.bank.get_clients_ranking(5)
+        plt.figure()
+        plt.bar([c["name"] for c in top], [c["total_balance"] for c in top])
+        plt.title("Балансы топ-клиентов")
+        plt.xticks(rotation=45)
+        plt.savefig(f"{output_dir}/top_balances.png")
+        plt.close()
+
+        if self.audit._logs:
+            days = [datetime.fromisoformat(l["time"]).strftime("%Y-%m-%d") for l in self.audit._logs] #//?
+            day_counts = Counter(days)
+            plt.figure()
+            plt.plot(sorted(day_counts.keys()), [day_counts[d] for d in sorted(day_counts.keys())], marker='o')
+            plt.title("Активность аудита по дням")
+            plt.xlabel("Дата")
+            plt.ylabel("Событий")
+            plt.savefig(f"{output_dir}/audit_activity.png")
+            plt.close()
+
+        return f"Графики сохранены в {output_dir}/"
