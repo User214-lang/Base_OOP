@@ -67,7 +67,7 @@ class BankAccount(AbstractAccount):
     def deposit(self, amount):
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
-        if self.status == "close": #//closed?
+        if self.status == "closed":
             raise AccountClosedError("Account closed")
         if not isinstance(amount, (int, float)) or amount <= 0:
             raise InvalidOperationError("Negative balance or TypeError")
@@ -77,8 +77,8 @@ class BankAccount(AbstractAccount):
     def withdraw(self, amount):
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
-        if self.status == "close":
-            raise AccountClosedError("Account close")
+        if self.status == "closed":
+            raise AccountClosedError("Account closed")
         if amount <=0:
             raise InvalidOperationError("Negative balance")
         if amount > self._balance:
@@ -112,12 +112,11 @@ class SavingsAccount(BankAccount):
         self._monthly_interest_rate = monthly_interest_rate
 
     def withdraw(self, amount):
-        
-        super().withdraw(amount)
         if self._balance - amount < self._min_balance:
             raise InsufficientFundsError(
             f"Снятие невозможно. Минимальный остаток: {self._min_balance} {self.currency}")
-        self._balance -= amount
+
+        super().withdraw(amount)
 
     def apply_monthly_interest(self):
         interest = self._balance * self._monthly_interest_rate
@@ -151,8 +150,8 @@ class PremiumAccount(BankAccount):
             raise InvalidOperationError("Сумма снятия <=0")
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
-        if self.status == "close":
-            raise AccountClosedError("Account close")
+        if self.status == "closed":
+            raise AccountClosedError("Account closed")
         if amount > self._max_transaction_limit:
             raise InvalidOperationError(f"Превышен лимит транзакций: {self._max_transaction_limit}")
         if amount > self._balance + self._overdraft_limit:
@@ -203,7 +202,7 @@ class InvestmentAccount(BankAccount):
     def withdraw(self, amount):
         if self.status == "frozen":
             raise AccountFrozenError("Account frozen")
-        if self.status == "close":
+        if self.status == "closed":
             raise AccountClosedError("Account closed")
         if not isinstance(amount, (int, float)) or amount <= 0:
             raise InvalidOperationError("Amount must be positive")
@@ -242,6 +241,7 @@ class Client:
     def __init__(self,
         full_name: str,
         age: int,
+        password: str,
         phone: str = "",
         email: str = "",
         status: str = "active",
@@ -252,9 +252,12 @@ class Client:
             raise ValueError("Возраст меньше 18")
         if status != "active":
             raise ValueError("Счет заморожен или закрыт")
+        if not password or not str(password).strip():
+            raise ValueError("Пароль не может быть пустым")
         
         self._full_name = full_name
         self._age = age
+        self._password = password
         self._phone = phone
         self._email = email
         self._status = status
@@ -308,7 +311,7 @@ class Bank:
         if account_id not in client._account_ids:
             raise InvalidOperationError(f"Клиент {user_id} не владеет счётом {account_id}")
         
-        self._accounts[account_id].status = "close"
+        self._accounts[account_id].status = "closed"
 
 
 
@@ -365,7 +368,7 @@ class Bank:
             raise ValueError("Клиент не найден.")
         client = self._clients[user_id]
 
-        if password != client.password:
+        if password != client._password:
             self._attempts[user_id] = self._attempts.get(user_id, 0) + 1
 
             if self._attempts[user_id] >= 3:
@@ -484,10 +487,14 @@ class TransactionProcessor:
     def process(self, transaction):
         transaction.commission = self._calc_commission(transaction)
 
-        if hasattr(transaction, 'sender_currency') and hasattr(transaction, 'receiver_currency'):
-            if transaction.sender_currency != transaction.receiver_currency:
-                self._convert(transaction)
+        acc_from = self.bank._accounts.get(transaction.sender)
+        acc_to = self.bank._accounts.get(transaction.receiver)
 
+        sender_currency = acc_from.currency if acc_from else transaction.currency
+        receiver_currency = acc_to.currency if acc_to else transaction.currency
+
+        if sender_currency != receiver_currency:
+            self._convert(transaction, sender_currency, receiver_currency)
 
         if self.audit:
             flags = self.audit.check_transaction(transaction)
@@ -518,7 +525,8 @@ class TransactionProcessor:
             try:
                 if self._run_bank_logic(tx):
                     return True
-            except ValueError as e:
+            except (ValueError, AccountFrozenError, AccountClosedError,
+                    InvalidOperationError, InsufficientFundsError) as e:
                 tx.reason = str(e)
                 self._log_error(tx, str(e))
                 return False
@@ -536,8 +544,8 @@ class TransactionProcessor:
             return max(tx.amount * 0.01, 10.0) #Пусть комиссия 1 процент, минимум 10
         return max(tx.amount * 0.005, 1.0) #0.5 процентом иначе
     
-    def _convert(self, tx):
-        pair = f"{tx.sender_currency}/{tx.receiver_currency}"
+    def _convert(self, tx, sender_currency, receiver_currency):
+        pair = f"{sender_currency}/{receiver_currency}"
         rate = self.exchange_rates.get(pair)
         if rate is None:
             raise ValueError(f"Курс для пары {pair} не найден")
@@ -550,31 +558,32 @@ class TransactionProcessor:
         acc_from = self.bank._accounts.get(tx.sender)
         acc_to = self.bank._accounts.get(tx.receiver)
 
-        if acc_from and acc_from.status == "frozen":
-            raise ValueError("Счёт отправителя заморожен")
-        if acc_to and acc_to.status == "frozen":
-            raise ValueError("Счёт получателя заморожен")
-
-        total_deduct = tx.amount + tx.commission
+        amount_to_deduct = getattr(tx, 'original_amount', tx.amount) + tx.commission
 
         if getattr(tx, 'is_external', False) and tx.type == "transfer":
             external_fee = 50.0
-            total_deduct += external_fee
+            amount_to_deduct += external_fee
 
-        if tx.type in ("transfer", "withdrawal"):
-            is_premium = hasattr(acc_from, '_overdraft_limit')
-            
-            if not is_premium and acc_from._balance < total_deduct:
-                raise ValueError("Недостаточно средств. Уход в минус только для Premium-счета")
+        amount_to_credit = tx.amount
 
         if tx.type == "transfer":
-            acc_from._balance -= total_deduct
-            if acc_to:
-                acc_to._balance += tx.amount
+            if not acc_from:
+                raise ValueError("Счёт отправителя не найден")
+            if not acc_to:
+                raise ValueError("Счёт получателя не найден")
+            
+            acc_from.withdraw(amount_to_deduct)
+            acc_to.deposit(amount_to_credit)
+            
         elif tx.type == "deposit":
-            acc_to._balance += tx.amount
+            if not acc_to:
+                raise ValueError("Счёт получателя не найден")
+            acc_to.deposit(amount_to_credit)
+            
         elif tx.type == "withdrawal":
-            acc_from._balance -= total_deduct
+            if not acc_from:
+                raise ValueError("Счёт отправителя не найден")
+            acc_from.withdraw(amount_to_deduct)
 
         return True
 
